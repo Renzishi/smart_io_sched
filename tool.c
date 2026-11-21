@@ -217,12 +217,12 @@ u32 smart_io_task_state_to_enum(unsigned long state)
 		return SMART_IO_TASK_DEAD;
 	if (state & TASK_TRACED)
 		return SMART_IO_TASK_TRACED;
-	if (state & TASK_STOPPED)
-		return SMART_IO_TASK_STOPPED;
 	if (state & TASK_UNINTERRUPTIBLE)
 		return SMART_IO_TASK_UNINTERRUPTIBLE;
 	if (state & TASK_INTERRUPTIBLE)
 		return SMART_IO_TASK_INTERRUPTIBLE;
+	if (state & TASK_STOPPED)
+		return SMART_IO_TASK_STOPPED;
 #ifdef TASK_IDLE
 	if (state & TASK_IDLE)
 		return SMART_IO_TASK_IDLE;

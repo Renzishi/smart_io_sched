@@ -218,17 +218,16 @@ void smart_io_mark_bio_hint(struct bio *bio)
 
 /*
  * Foreground synchronous writes. A SYNC write from the foreground app is on the
- * submitting thread's critical path, so with the write floor released
- * (inflight_floor=0) it rides the HP queue instead of the BE backlog; every
- * other write keeps its background route. Writeback (REQ_BACKGROUND), journal
- * and metadata (REQ_META), cache flushes (REQ_PREFLUSH) and anything above 64K
- * are excluded so a write storm from the foreground app cannot take over the HP
- * lane. REQ_FUA stays eligible: it is synchronous by definition.
+ * submitting thread's critical path, so it rides the HP queue instead of the
+ * BE backlog (the floor keeps an explicitly HP-routed write on the HP route);
+ * every other write keeps its background route. Writeback (REQ_BACKGROUND),
+ * journal and metadata (REQ_META), cache flushes (REQ_PREFLUSH) and anything
+ * above 64K are excluded so a write storm from the foreground app cannot take
+ * over the HP lane. REQ_FUA stays eligible: it is synchronous by definition.
  *
  * Marking only the HP route bit (not VIP/PGF/PI) keeps such a write in the
  * non-VIP half of the HP queue, where dd_dispatch_hp() orders it by arrival
- * against the foreground reads. With the floor on, nothing is marked at all and
- * the write path is byte-for-byte the baseline.
+ * against the foreground reads.
  */
 #define SMART_IO_FG_WRITE_HP_MAX_BYTES	(64 * 1024)
 

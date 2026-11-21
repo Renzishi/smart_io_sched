@@ -63,9 +63,6 @@ static atomic_t background_deadline_ms =
  * complete). No starvation backstop. Runtime knob
  * (/proc/smart_io_sched/queue_tokens). */
 static atomic_t queue_tokens[SMART_IO_TOKEN_COUNT];
-/* Floor policy: writes always BE, reads never below RT. Default on keeps
- * low-priority reads in the RT slot so that BE stays the write-only queue. */
-static atomic_t inflight_floor = ATOMIC_INIT(1);
 /* Cap on HP-queue in-flight writes, i.e. the foreground SYNC writes promoted
  * off the BE backlog by smart_io_mark_bio_write(): 0 = uncapped. Unlike
  * queue_tokens this bound also applies with the throttle off, because it is
@@ -220,12 +217,11 @@ smart_io_throttle_queue_from_ioprio(u16 ioprio)
 		SMART_IO_QUEUE_HP : SMART_IO_QUEUE_RT;
 }
 
-/* Floor policy (inflight_floor): writes always go to BE; reads are never
- * below RT. Applied to a freshly derived queue class only (already
- * classified requests carry the floored class in their metadata). The floor
- * does not demote a write that was explicitly routed to HP: that is the
- * foreground SYNC write, and marking it at bio time is already gated on the
- * same knob, so with the floor on no write ever reaches this exception. */
+/* Floor policy (always on): writes always go to BE; reads are never below
+ * RT. Applied to a freshly derived queue class only (already classified
+ * requests carry the floored class in their metadata). The floor does not
+ * demote a write that was explicitly routed to HP: that is the foreground
+ * SYNC write, which keeps the HP route. */
 static enum smart_io_queue_class
 smart_io_throttle_floor_queue_class(enum smart_io_queue_class qc, bool is_write)
 {
@@ -3235,17 +3231,6 @@ int smart_io_throttle_get_app_tokens(struct smart_io_app_token_entry *out,
 	}
 	spin_unlock_irqrestore(&throttle_config_lock, flags);
 	return n;
-}
-
-int smart_io_throttle_set_inflight_floor(bool enabled)
-{
-	atomic_set(&inflight_floor, enabled ? 1 : 0);
-	return 0;
-}
-
-bool smart_io_throttle_get_inflight_floor(void)
-{
-	return atomic_read(&inflight_floor) != 0;
 }
 
 int smart_io_throttle_set_ratios(u32 light_pct, u32 medium_pct,

@@ -393,9 +393,6 @@ int smart_io_throttle_set_app_token(u32 uid, u32 vip, u32 hp, u32 rt, u32 be);
 int smart_io_throttle_clear_app_tokens(void);
 int smart_io_throttle_get_app_tokens(struct smart_io_app_token_entry *out,
 				     int max_entries);
-/* Floor policy: writes always go to BE, reads are never below RT. */
-int smart_io_throttle_set_inflight_floor(bool enabled);
-bool smart_io_throttle_get_inflight_floor(void);
 /* True when a request of token class tc may be dispatched (its in-flight
  * count is below the token cap, or the class is uncapped). Caller must hold
  * ctx->lock. */

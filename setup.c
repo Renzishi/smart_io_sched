@@ -3,7 +3,6 @@
 #include "io_semantics.h"
 #include "procfs_export.h"
 #include "smart_deadline.h"
-#include "smart_io_dirtyrate.h"
 #include "smart_io_log.h"
 #include "smart_io_rl_policy.h"
 #include "system_context.h"
@@ -60,17 +59,9 @@ static int __init smart_io_init(void)
 		goto err_deadline;
 	}
 
-	// ret = smart_io_dirtyrate_init();
-	// if (ret) {
-	// 	smart_io_log_err("smart_io_dirtyrate_init failed: %d\n", ret);
-	// 	goto err_ufs;
-	// }
-
 	smart_io_log_info("module loaded. Tracepoint-based, GKI cautious.\n");
 	return 0;
 
-// err_ufs:
-// 	smart_io_ufs_priority_exit();
 err_deadline:
 	smart_deadline_exit();
 err_ctx:

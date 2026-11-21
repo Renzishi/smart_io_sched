@@ -15,6 +15,7 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/spinlock.h>
+#include <linux/sbitmap.h>
 #include <linux/string.h>
 #include <linux/user_namespace.h>
 #include <linux/swap.h>
@@ -25,7 +26,8 @@
 
 #include "block_helper.h"
 #include "io_semantics.h"
-#include "keyio_dt_v5.h"
+#include "io_lite_model.h"
+#include "keyio_s_state.h"
 #include "smart_io_rl.h"
 #include "smart_io_log.h"
 #include "smart_io_policy.h"
@@ -39,7 +41,17 @@
 static bool keyio_dt_v5_on;
 module_param(keyio_dt_v5_on, bool, 0644);
 MODULE_PARM_DESC(keyio_dt_v5_on,
-		 "Evaluate the depth-8 keyio v5 tree on sdc insert (default off)");
+		 "Enable keyio model inference at sdc insert (default off)");
+
+static bool keyio_apply_result;
+module_param(keyio_apply_result, bool, 0644);
+MODULE_PARM_DESC(keyio_apply_result,
+		 "Apply positive KeyIO verdict by marking request VIP/PI (default off; shadow)");
+
+static u32 keyio_douyin_uid = 10275;
+module_param(keyio_douyin_uid, uint, 0644);
+MODULE_PARM_DESC(keyio_douyin_uid,
+		 "Foreground UID for Douyin app label aweme (device-specific)");
 
 /* Which op class may be promoted: 0=both, 1=reads only, 2=writes only. */
 static int keyio_mark_op;
@@ -47,24 +59,22 @@ module_param(keyio_mark_op, int, 0644);
 MODULE_PARM_DESC(keyio_mark_op,
 		 "keyio promotion scope: 0=both 1=reads only 2=writes only");
 
-/* Print at most this many tree evaluations (0 = off) for field debugging. */
+/* Print at most this many model evaluations (0 = off, negative = unlimited). */
 static int keyio_debug_n;
 module_param(keyio_debug_n, int, 0644);
 /* Sample 1 in every keyio_debug_every evaluations, so the lines are spread
  * across the whole capture instead of being rotated out of the ring buffer. */
 static int keyio_debug_every = 1;
 module_param(keyio_debug_every, int, 0644);
-static bool keyio_debug_fg_only = true;
+static bool keyio_debug_fg_only;
 module_param(keyio_debug_fg_only, bool, 0644);
 MODULE_PARM_DESC(keyio_debug_n,
-		 "Log the first N keyio v5 evaluations with their inputs (0=off)");
+		 "Log sampled positive KeyIO decisions (0=off, negative=unlimited; requires raw tracing)");
 
-/* The teacher was trained on non-main-thread requests only. */
-/* 0 = evaluate any foreground app; otherwise only this uid. */
 static bool keyio_debug_emit = true;
 module_param(keyio_debug_emit, bool, 0644);
 MODULE_PARM_DESC(keyio_debug_emit,
-		 "Emit keyio_verdict / keyio_skip_main lines (default on; off for A/B)");
+		 "Allow KeyIO samples via keyio_debug_n (default on)");
 
 /*
  * Set of foreground uids the decision applies to, written as a comma separated
@@ -843,252 +853,93 @@ static void emit_raw_complete(const struct smart_io_event *evt,
 			  evt->io_op, nr_bytes, evt->ts_issue - evt->ts_insert, evt->ts_complete - evt->ts_issue);
 }
 
-/*
- * keyio: critical-IO decision at the last point where it can still influence
- * the queue. Called from dd_insert_request() *before* the queue class is
- * latched, because afterwards only the hint bits change and the HP/RT/BE
- * assignment is already frozen (see smart_io_throttle_select_queue()).
- *
- * sdc only (loop and other devices are excluded), skipping requests that are
- * already VIP. A positive verdict adds the VIP+PI hints so the request is
- * classified into the VIP segment.
- */
-static int keyio_dbg_seen;
-static u64 keyio_dbg_total;
+/* Keyio runs before smart-deadline latches the queue class. */
+static atomic_t keyio_dbg_seen = ATOMIC_INIT(0);
+static atomic_t keyio_dbg_total = ATOMIC_INIT(0);
 
-static void keyio_dbg_emit(const char *reason, struct request *rq, u8 out)
+static int keyio_s_debug_sample(u32 uid, uid_t fg_uid)
 {
-	uid_t dbg_fg = 0;
-	u32 dbg_scene = 0;
-	u32 dbg_uid;
+	int limit = READ_ONCE(keyio_debug_n);
+	int stride = READ_ONCE(keyio_debug_every);
+	int seq;
 
-	if (keyio_debug_n <= 0 || keyio_dbg_seen >= keyio_debug_n)
-		return;
-	if (keyio_debug_every > 0 && (keyio_dbg_total % keyio_debug_every) != 0)
-		return;
-
-	/*
-	 * Only log requests of the foreground app: a uniform sample lands almost
-	 * entirely outside the launch window, where other apps and fio dominate.
-	 */
-	if (keyio_debug_fg_only) {
-		smart_io_get_fg_ctx(&dbg_fg, &dbg_scene);
-		dbg_uid = from_kuid(&init_user_ns, current_uid());
-		if (dbg_uid != (u32)dbg_fg)
-			return;
-	}
-	keyio_dbg_seen++;
-	smart_io_raw_emit("keyio_v5_dbg: seq=%d reason=%s op=%u ioprio=%u size=%u fg=%u uid=%u pid=%d tgid=%d out=%u comm=%s\n",
-			  keyio_dbg_seen, reason,
-			  rq ? (op_is_write(req_op(rq)) ? 1u : 0u) : 9u,
-			  rq ? req_get_ioprio(rq) : 0,
-			  rq ? blk_rq_bytes(rq) : 0,
-			  (u32)dbg_fg,
-			  from_kuid(&init_user_ns, current_uid()),
-			  current->pid, current->tgid, out, current->comm);
+	if (!limit || !READ_ONCE(keyio_debug_emit) ||
+	    !atomic_read(&rawdata_trace_enabled) ||
+	    (READ_ONCE(keyio_debug_fg_only) && uid != fg_uid) ||
+	    (limit > 0 && atomic_read(&keyio_dbg_seen) >= limit))
+		return 0;
+	if (stride > 1 && (u32)atomic_inc_return(&keyio_dbg_total) % (u32)stride)
+		return 0;
+	seq = atomic_inc_return(&keyio_dbg_seen);
+	return limit < 0 || seq <= limit ? seq : 0;
 }
 
-static void keyio_dbg_emit_bio(const char *reason, struct bio *bio, u8 out)
+/* Returns the sampled verdict sequence for optional merge correlation. */
+int smart_io_keyio_decide(struct request *rq)
 {
-	uid_t dbg_fg = 0;
-	u32 dbg_scene = 0;
-	u32 dbg_uid;
-
-	if (keyio_debug_n <= 0 || keyio_dbg_seen >= keyio_debug_n)
-		return;
-	if (keyio_debug_every > 0 && (keyio_dbg_total % keyio_debug_every) != 0)
-		return;
-
-	smart_io_get_fg_ctx(&dbg_fg, &dbg_scene);
-	dbg_uid = from_kuid(&init_user_ns, current_uid());
-	if (keyio_debug_fg_only && dbg_uid != (u32)dbg_fg)
-		return;
-
-	keyio_dbg_seen++;
-	smart_io_raw_emit("keyio_v5_dbg: seq=%d reason=%s src=bio op=%u ioprio=%u size=%u fg=%u uid=%u pid=%d tgid=%d out=%u comm=%s\n",
-			  keyio_dbg_seen, reason,
-			  bio ? bio_op(bio) : 9u,
-			  bio ? bio->bi_ioprio : 0,
-			  bio ? bio->bi_iter.bi_size : 0,
-			  (u32)dbg_fg, dbg_uid,
-			  current->pid, current->tgid, out, current->comm);
-}
-
-/*
- * Bio-side keyio decision.
- *
- * Runs from tp_bio_queue_cb, i.e. before the request exists and therefore before
- * the queue class is latched, so a VIP hint stamped here actually changes where
- * the request is dispatched. Only cheap inputs are gathered: bio op/size/ioprio,
- * the submitter's uid and comm, the runqueue length, the main-thread S flag and
- * the current cpu.
- */
-void smart_io_keyio_decide_bio(struct bio *bio)
-{
+	struct io_lite_features features = {};
+	struct keyio_s_snapshot state;
 	uid_t fg_uid;
-	u32 scene;
-	u32 uid;
-	u16 file_ext;
-	u32 main_is_s;
-	u8 keyio;
+	const struct sbitmap *tags;
+	u32 uid, bytes, tag_busy;
+	int op, sample;
+	u64 start_ns = 0;
+	bool positive, apply;
 
-	keyio_dbg_total++;
+	if (!rq || !READ_ONCE(keyio_dt_v5_on) || !rq->q || !rq->q->disk ||
+	    strcmp(rq->q->disk->disk_name, "sdc"))
+		return 0;
+	if (is_vip_request(rq) || (rq->cmd_flags & (REQ_PREFLUSH | REQ_FUA)) ||
+	    (req_op(rq) != REQ_OP_READ && req_op(rq) != REQ_OP_WRITE))
+		return 0;
+	op = READ_ONCE(keyio_mark_op);
+	if ((op == 1 && op_is_write(req_op(rq))) ||
+	    (op == 2 && !op_is_write(req_op(rq))))
+		return 0;
 
-	if (!bio || !keyio_dt_v5_on) {
-		keyio_dbg_emit_bio("off", bio, 9);
-		return;
-	}
-	if (bio_op(bio) != REQ_OP_READ && bio_op(bio) != REQ_OP_WRITE) {
-		keyio_dbg_emit_bio("bad_op", bio, 9);
-		return;
-	}
-	if (!bio->bi_bdev || !bio->bi_bdev->bd_disk ||
-	    strcmp(bio->bi_bdev->bd_disk->disk_name, "sdc")) {
-		keyio_dbg_emit_bio("not_sdc", bio, 9);
-		return;
-	}
-	if (is_vip_ioprio(bio->bi_ioprio)) {
-		keyio_dbg_emit_bio("already_vip", bio, 9);
-		return;
-	}
-	if (keyio_mark_op == 1 && bio_op(bio) == REQ_OP_WRITE) {
-		keyio_dbg_emit_bio("op_gate", bio, 9);
-		return;
-	}
-	if (keyio_mark_op == 2 && bio_op(bio) == REQ_OP_READ) {
-		keyio_dbg_emit_bio("op_gate", bio, 9);
-		return;
-	}
-
-	smart_io_get_fg_ctx(&fg_uid, &scene);
-	if (!keyio_uid_is_target((u32)fg_uid))
-		return;
-
+	fg_uid = smart_io_get_fg_uid();
+	if (fg_uid == (uid_t)-1 || fg_uid != READ_ONCE(keyio_douyin_uid) ||
+	    !keyio_uid_is_target(fg_uid))
+		return 0;
 	uid = from_kuid(&init_user_ns, current_uid());
+	if (READ_ONCE(keyio_skip_main) && uid == fg_uid && current->pid == current->tgid)
+		return 0;
+	bytes = blk_rq_bytes(rq);
+	if (!bytes || !rq->mq_hctx || !rq->mq_hctx->sched_tags)
+		return 0;
 
-	if (keyio_skip_main && uid == (u32)fg_uid &&
-	    current->pid == current->tgid) {
-		if (keyio_debug_emit)
-			smart_io_raw_emit("keyio_skip_main: op=%u size=%u uid=%u fg=%u pid=%d tgid=%d comm=%s\n",
-				  bio_op(bio), bio->bi_iter.bi_size,
-				  uid, (u32)fg_uid, current->pid, current->tgid,
-				  current->comm);
-		return;
-	}
+	sample = keyio_s_debug_sample(uid, fg_uid);
+	if (sample)
+		start_ns = ktime_get_ns();
+	if (!keyio_s_snapshot(fg_uid, &state))
+		return 0;
 
-	file_ext = extract_first_bio_file_ext(bio);
-	main_is_s = smart_io_rl_main_in_s() ? 1 : 0;
+	tags = &rq->mq_hctx->sched_tags->bitmap_tags.sb;
+	tag_busy = sbitmap_weight(tags);
+	if (tag_busy > READ_ONCE(tags->depth))
+		return 0;
 
-	keyio = keyio_dtv5_predict(bio->bi_iter.bi_size,
-				   bio_op(bio) == REQ_OP_WRITE ? 1 : 0,
-				   bio->bi_ioprio,
-				   get_runqueue_len(),
-				   file_ext,
-				   main_is_s,
-				   uid == (u32)fg_uid ? 1 : 0,
-				   current->comm, smp_processor_id(),
-				   uid);
-
-	if (keyio_debug_emit)
-		smart_io_raw_emit("keyio_verdict: op=%u size=%u ioprio=%u runq=%u fext=%u mis=%u uid=%u fg=%u feq=%u pid=%d tgid=%d out=%u comm=%s\n",
-			  bio_op(bio), bio->bi_iter.bi_size, bio->bi_ioprio,
-			  get_runqueue_len(), file_ext, main_is_s,
-			  uid, (u32)fg_uid, uid == (u32)fg_uid ? 1u : 0u,
-			  current->pid, current->tgid, keyio, current->comm);
-
-	if (keyio)
-		smart_io_mark_bio_vip_pi(bio);
-}
-
-void smart_io_keyio_decide(struct request *rq)
-{
-	char comm[TASK_COMM_LEN];
-	uid_t fg_uid;
-	u32 scene;
-	u32 uid;
-	u16 file_ext;
-	u32 main_is_s;
-	u8 keyio;
-
-	{
-		uid_t dbg_fg = 0;
-		u32 dbg_scene = 0;
-		u32 dbg_uid = from_kuid(&init_user_ns, current_uid());
-
-		smart_io_get_fg_ctx(&dbg_fg, &dbg_scene);
-		if (keyio_debug_emit)
-		smart_io_raw_emit("keyio_rq_enter: op=%u ioprio=%u size=%u fgon=%u uid=%u fg=%u feq=%u pid=%d tgid=%d comm=%s\n",
-				  rq ? (op_is_write(req_op(rq)) ? 1u : 0u) : 99u,
-				  rq ? req_get_ioprio(rq) : 0u,
-				  rq ? blk_rq_bytes(rq) : 0u,
-				  keyio_dt_v5_on ? 1u : 0u,
-				  dbg_uid, (u32)dbg_fg,
-				  dbg_uid == (u32)dbg_fg ? 1u : 0u,
-				  current->pid, current->tgid, current->comm);
-	}
-
-	keyio_dbg_total++;
-
-	if (!rq || !keyio_dt_v5_on) {
-		keyio_dbg_emit("off", rq, 9);
-		return;
-	}
-	if (!rq->q || !rq->q->disk ||
-	    strcmp(rq->q->disk->disk_name, "sdc")) {
-		keyio_dbg_emit("not_sdc", rq, 9);
-		return;
-	}
-	if (is_vip_request(rq)) {
-		keyio_dbg_emit("already_vip", rq, 9);
-		return;
-	}
-	if (keyio_mark_op == 1 && op_is_write(req_op(rq))) {
-		keyio_dbg_emit("op_gate", rq, 9);
-		return;
-	}
-	if (keyio_mark_op == 2 && !op_is_write(req_op(rq))) {
-		keyio_dbg_emit("op_gate", rq, 9);
-		return;
-	}
-
-	smart_io_get_fg_ctx(&fg_uid, &scene);
-	if (!keyio_uid_is_target((u32)fg_uid))
-		return;
-
-	uid = from_kuid(&init_user_ns, current_uid());
-
-	if (keyio_skip_main && uid == (u32)fg_uid &&
-	    current->pid == current->tgid) {
-		keyio_dbg_emit("main", rq, 9);
-		return;
-	}
-
-	get_task_comm(comm, current);
-	file_ext = rq->bio ? extract_first_bio_file_ext(rq->bio)
-			   : SMART_IO_FILE_EXT_UNKNOWN;
-
-	main_is_s = smart_io_rl_main_in_s() ? 1 : 0;
-	keyio = keyio_dtv5_predict(blk_rq_bytes(rq),
-				   op_is_write(req_op(rq)) ? 1 : 0,
-				   req_get_ioprio(rq),
-				   get_runqueue_len(),
-				   file_ext,
-				   main_is_s,
-				   uid == (u32)fg_uid ? 1 : 0,
-				   comm, smp_processor_id(), uid);
-
-	keyio_dbg_emit("decided", rq, keyio);
-
-	if (keyio_debug_emit)
-		smart_io_raw_emit("keyio_rq_verdict: op=%u ioprio=%u size=%u runq=%u fext=%u mis=%u uid=%u fg=%u feq=%u pid=%d tgid=%d out=%u comm=%s\n",
-				  op_is_write(req_op(rq)) ? 1u : 0u,
-				  req_get_ioprio(rq), blk_rq_bytes(rq),
-				  get_runqueue_len(), file_ext, main_is_s,
-				  uid, (u32)fg_uid, uid == (u32)fg_uid ? 1u : 0u,
-				  current->pid, current->tgid, keyio, comm);
-
-	if (keyio)
+	features.main_state_age_us = state.age_us;
+	features.binder_server = state.binder_server;
+	features.binder_pending = state.binder_pending;
+	features.issuer_is_app = state.issuer_is_app;
+	features.tag_busy = tag_busy;
+	features.cpu = raw_smp_processor_id();
+	features.bytes = bytes;
+	features.phys_segments = rq->nr_phys_segments;
+	positive = io_lite_predict_features(&features);
+	apply = positive && READ_ONCE(keyio_apply_result) &&
+		(smart_io_get_fg_uid() == fg_uid);
+	if (sample && positive)
+		smart_io_raw_emit("keyio_model_verdict: model=s_candidate_8 seq=%d rq=%p uid=%u fg=%u op=%u bytes=%u main_state=S main_state_age_us=%llu binder_server=%u binder_pending=%u issuer_is_app=%u tag_busy=%lld cpu=%lld phys_segments=%lld elapsed_ns=%llu out=1 apply=%u\n",
+				  sample, rq, uid, fg_uid, (u32)req_op(rq), bytes,
+				  state.age_us, state.binder_server, state.binder_pending,
+				  state.issuer_is_app, features.tag_busy,
+				  features.cpu, features.phys_segments,
+				  ktime_get_ns() - start_ns, apply);
+	if (apply)
 		mark_request_vip_pi(rq);
+	return positive ? sample : 0;
 }
 
 static void fill_record_from_current(struct rq_record *rec, struct request *rq,

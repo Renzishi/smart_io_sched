@@ -12,6 +12,7 @@
 
 #include <uapi/linux/android/binder.h>
 
+#include "keyio_s_state.h"
 #include "smart_io_log.h"
 #include "system_context.h"
 #include "tp_binder.h"
@@ -55,6 +56,7 @@ struct tracepoints_table {
 	void *func;
 	struct tracepoint *tp;
 	bool init;
+	bool optional;
 };
 
 static inline u32 task_uid_nr_safe(const struct task_struct *task)
@@ -259,6 +261,7 @@ static void tp_sync_txn_recvd_cb(void *ignore, struct task_struct *tsk,
 
 	if (!tsk || !from || tsk == from)
 		return;
+	keyio_s_binder_direct(tsk, from);
 	if (atomic_read(&smart_io_enabled) == 0)
 		return;
 
@@ -294,7 +297,7 @@ static void tp_binder_transaction_record_cb(void *ignore,
 {
 	(void)ignore;
 	(void)tr;
-	(void)t;
+	keyio_s_binder_reply(in_reply_to, t);
 
 	if (!in_reply_to)
 		return;
@@ -318,8 +321,9 @@ static void tp_proc_transaction_finish_cb(void *ignore,
 {
 	(void)ignore;
 	(void)proc;
-	(void)t;
 	(void)pending_async;
+	if (sync)
+		keyio_s_binder_send(t);
 
 	if (!sync || atomic_read(&smart_io_enabled) == 0)
 		return;
@@ -334,6 +338,11 @@ static void tp_proc_transaction_finish_cb(void *ignore,
 	atomic_set(&main_in_binder_dir, 1);
 }
 
+static void tp_keyio_binder_received(void *ignore, struct binder_transaction *t)
+{
+	keyio_s_binder_received(t);
+}
+
 static struct tracepoints_table interests[] = {
 	{ .name = "android_vh_sync_txn_recvd",
 	  .func = tp_sync_txn_recvd_cb },
@@ -341,6 +350,8 @@ static struct tracepoints_table interests[] = {
 	  .func = tp_binder_transaction_record_cb },
 	{ .name = "android_vh_binder_proc_transaction_finish",
 	  .func = tp_proc_transaction_finish_cb },
+	{ .name = "binder_transaction_received",
+	  .func = tp_keyio_binder_received, .optional = true },
 };
 
 #define FOR_EACH_INTEREST(i) \
@@ -362,6 +373,7 @@ void unregister_binder_tracepoints(void)
 {
 	int i;
 
+	keyio_s_binder_ready(false);
 	FOR_EACH_INTEREST(i) {
 		if (interests[i].init) {
 			tracepoint_probe_unregister(interests[i].tp,
@@ -387,6 +399,8 @@ int register_binder_tracepoints(void)
 		if (!interests[i].tp) {
 			smart_io_log_err("tracepoint %s not found\n",
 					 interests[i].name);
+			if (interests[i].optional)
+				continue;
 			unregister_binder_tracepoints();
 			return -EINVAL;
 		}
@@ -396,6 +410,8 @@ int register_binder_tracepoints(void)
 		if (ret) {
 			smart_io_log_err("failed to register %s: %d\n",
 					 interests[i].name, ret);
+			if (interests[i].optional)
+				continue;
 			unregister_binder_tracepoints();
 			return ret;
 		}
@@ -405,5 +421,6 @@ int register_binder_tracepoints(void)
 				  interests[i].name);
 	}
 
+	keyio_s_binder_ready(interests[ARRAY_SIZE(interests) - 1].init);
 	return 0;
 }

@@ -7,7 +7,6 @@
 #include "filter.h"
 #include "io_semantics.h"
 #include "procfs_export.h"
-#include "smart_io_dirtyrate.h"
 #include "smart_io_log.h"
 #include "smart_io_policy.h"
 #include "smart_io_rl.h"
@@ -129,84 +128,6 @@ static int proc_parse_u32(const char __user *ub, size_t c, u32 *val)
 
 	return kstrtou32(strstrip(buf), 10, val);
 }
-
-static int proc_parse_u64(const char __user *ub, size_t c, u64 *val)
-{
-	char buf[32];
-
-	if (c > sizeof(buf) - 1)
-		return -E2BIG;
-	if (copy_from_user(buf, ub, c))
-		return -EFAULT;
-	buf[c] = 0;
-
-	return kstrtou64(strstrip(buf), 10, val);
-}
-
-static ssize_t dirtyrate_enable_write(struct file *f,
-					      const char __user *ub, size_t c,
-					      loff_t *p)
-{
-	int enabled;
-	int ret = proc_parse_int(ub, c, &enabled);
-
-	if (ret || (enabled != 0 && enabled != 1))
-		return ret ?: -EINVAL;
-	ret = smart_io_dirtyrate_set_enabled(enabled != 0);
-	return ret ?: c;
-}
-
-static int dirtyrate_enable_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "%d\n", smart_io_dirtyrate_get_enabled() ? 1 : 0);
-	return 0;
-}
-
-static int dirtyrate_enable_open(struct inode *i, struct file *f)
-{
-	return single_open(f, dirtyrate_enable_show, NULL);
-}
-
-static ssize_t dirtyrate_wkbps_write(struct file *f,
-					     const char __user *ub, size_t c,
-					     loff_t *p)
-{
-	u64 wkbps;
-	int ret = proc_parse_u64(ub, c, &wkbps);
-
-	if (ret)
-		return ret;
-	ret = smart_io_dirtyrate_set_wkbps(wkbps);
-	return ret ?: c;
-}
-
-static int dirtyrate_wkbps_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "%llu\n",
-		   (unsigned long long)smart_io_dirtyrate_get_wkbps());
-	return 0;
-}
-
-static int dirtyrate_wkbps_open(struct inode *i, struct file *f)
-{
-	return single_open(f, dirtyrate_wkbps_show, NULL);
-}
-
-static const struct proc_ops dirtyrate_enable_ops = {
-	.proc_open = dirtyrate_enable_open,
-	.proc_read = seq_read,
-	.proc_write = dirtyrate_enable_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
-};
-
-static const struct proc_ops dirtyrate_wkbps_ops = {
-	.proc_open = dirtyrate_wkbps_open,
-	.proc_read = seq_read,
-	.proc_write = dirtyrate_wkbps_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
-};
 
 static ssize_t fg_uid_write(struct file *f, const char __user *ub, size_t c,
 			    loff_t *p)
@@ -607,40 +528,6 @@ static const struct proc_ops queue_tokens_ops = {
 	.proc_open = queue_tokens_open,
 	.proc_read = seq_read,
 	.proc_write = queue_tokens_write,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
-};
-
-/* inflight_floor: 1 = writes always BE, reads never below RT. */
-static ssize_t inflight_floor_write(struct file *f, const char __user *ub,
-				    size_t c, loff_t *p)
-{
-	u32 val;
-	int ret;
-
-	ret = proc_parse_u32(ub, c, &val);
-	if (ret)
-		return ret;
-	ret = smart_io_throttle_set_inflight_floor(val != 0);
-	return ret ? ret : c;
-}
-
-static int inflight_floor_show(struct seq_file *m, void *v)
-{
-	seq_printf(m, "%u\n",
-		   smart_io_throttle_get_inflight_floor() ? 1U : 0U);
-	return 0;
-}
-
-static int inflight_floor_open(struct inode *i, struct file *f)
-{
-	return single_open(f, inflight_floor_show, NULL);
-}
-
-static const struct proc_ops inflight_floor_ops = {
-	.proc_open = inflight_floor_open,
-	.proc_read = seq_read,
-	.proc_write = inflight_floor_write,
 	.proc_lseek = seq_lseek,
 	.proc_release = single_release,
 };
@@ -1398,18 +1285,6 @@ struct proc_node {
 
 struct proc_node proc_nodes[] = {
 	{
-		.name = "dirtyrate_enable",
-		.ops = &dirtyrate_enable_ops,
-		.mode = 0644,
-		.exist = false,
-	},
-	{
-		.name = "dirtyrate_wkbps",
-		.ops = &dirtyrate_wkbps_ops,
-		.mode = 0644,
-		.exist = false,
-	},
-	{
 		.name = "enable",
 		.ops = &(struct proc_ops){
 			.proc_open = enable_open,
@@ -1510,12 +1385,6 @@ struct proc_node proc_nodes[] = {
 	{
 		.name = "queue_tokens",
 		.ops = &queue_tokens_ops,
-		.mode = 0644,
-		.exist = false,
-	},
-	{
-		.name = "inflight_floor",
-		.ops = &inflight_floor_ops,
 		.mode = 0644,
 		.exist = false,
 	},

@@ -8,6 +8,7 @@
 #include <linux/tracepoint.h>
 #include <linux/user_namespace.h>
 
+#include "keyio_s_state.h"
 #include "smart_io_log.h"
 #include "smart_io_rl.h"
 #include "system_context.h"
@@ -76,10 +77,14 @@ static void tp_sched_switch_cb(void *ignore, bool preempt,
 	 * switch-out into S/D starts the interval; switch-in (or a preempt
 	 * out, prev_state RUNNING) ends/does-not-start it.
 	 */
-	if (prev_main)
+	if (prev_main) {
 		smart_io_rl_track_switch_out(prev_state, preempt);
-	if (next_main)
+		keyio_s_main_event(prev, !preempt && prev_state == TASK_INTERRUPTIBLE);
+	}
+	if (next_main) {
 		smart_io_rl_track_switch_in();
+		keyio_s_main_event(next, false);
+	}
 
 	if (!prev_main && !next_main)
 		return;
@@ -118,6 +123,7 @@ static void tp_sched_waking_cb(void *ignore, struct task_struct *task)
 
 	/* End the block interval (always, not gated by print). */
 	smart_io_rl_track_wakeup();
+	keyio_s_main_event(task, false);
 
 	if (unlikely(atomic_read(&rawdata_trace_enabled) == 0))
 		return;
@@ -133,16 +139,23 @@ static void tp_sched_waking_cb(void *ignore, struct task_struct *task)
 			  in_serving_softirq() ? 1U : 0U);
 }
 
+static void tp_keyio_sched_exit(void *ignore, struct task_struct *task)
+{
+	keyio_s_task_exit(task);
+}
+
 struct sched_tracepoint_entry {
 	const char *name;
 	void *func;
 	struct tracepoint *tp;
 	bool init;
+	bool optional;
 };
 
 static struct sched_tracepoint_entry sched_tps[] = {
 	{ .name = "sched_switch", .func = tp_sched_switch_cb },
 	{ .name = "sched_waking", .func = tp_sched_waking_cb },
+	{ .name = "sched_process_exit", .func = tp_keyio_sched_exit, .optional = true },
 };
 
 #define FOR_EACH_SCHED_TP(i) \
@@ -164,6 +177,7 @@ void unregister_sched_tracepoints(void)
 {
 	int i;
 
+	keyio_s_sched_ready(false);
 	FOR_EACH_SCHED_TP(i) {
 		if (sched_tps[i].init) {
 			tracepoint_probe_unregister(sched_tps[i].tp,
@@ -187,6 +201,8 @@ int register_sched_tracepoints(void)
 		if (!sched_tps[i].tp) {
 			smart_io_log_warn("tracepoint %s not found, sched raw tracing disabled.\n",
 					  sched_tps[i].name);
+			if (sched_tps[i].optional)
+				continue;
 			unregister_sched_tracepoints();
 			return -ENOENT;
 		}
@@ -196,6 +212,8 @@ int register_sched_tracepoints(void)
 		if (ret) {
 			smart_io_log_warn("failed to register %s: %d, sched raw tracing disabled.\n",
 					  sched_tps[i].name, ret);
+			if (sched_tps[i].optional)
+				continue;
 			unregister_sched_tracepoints();
 			return ret;
 		}
@@ -203,5 +221,6 @@ int register_sched_tracepoints(void)
 		smart_io_log_info("tracepoint %s registered.\n", sched_tps[i].name);
 	}
 
+	keyio_s_sched_ready(sched_tps[ARRAY_SIZE(sched_tps) - 1].init);
 	return 0;
 }

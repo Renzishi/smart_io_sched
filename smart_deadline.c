@@ -32,6 +32,7 @@
 #include "smart_deadline.h"
 #include "smart_io_rl.h"
 #include "io_semantics.h"
+#include "trace_instance.h"
 #include "smart_io_throttle.h"
 #include "smart_io_prio_policy.h"
 
@@ -1454,6 +1455,7 @@ static void dd_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 	const enum dd_data_dir data_dir = rq_data_dir(rq);
 	struct dd_per_prio *per_prio;
 	enum dd_prio prio;
+	int keyio_sample;
 
 	lockdep_assert_held(&dd->lock);
 
@@ -1465,7 +1467,7 @@ static void dd_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 	 */
 	smart_io_rl_classify_request(rq);
 	/* Must run before the queue class is latched below. */
-	smart_io_keyio_decide(rq);
+	keyio_sample = smart_io_keyio_decide(rq);
 	smart_io_throttle_classify_request(&dd->throttle, rq);
 	prio = (enum dd_prio)smart_io_throttle_select_queue(rq);
 	per_prio = &dd->per_prio[prio];
@@ -1473,8 +1475,11 @@ static void dd_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 		per_prio->stats.inserted++;
 	rq->elv.priv[0] = per_prio;
 
-	if (blk_mq_sched_try_insert_merge(q, rq, free))
+	if (blk_mq_sched_try_insert_merge(q, rq, free)) {
+		if (keyio_sample)
+			smart_io_raw_emit("keyio_s_merge: seq=%d rq=%p\n", keyio_sample, rq);
 		return;
+	}
 
 	trace_block_rq_insert(rq);
 
