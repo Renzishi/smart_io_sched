@@ -3,7 +3,7 @@
 #include "block_helper.h"
 #include "smart_io_prio_policy.h"
 #include "linux/compiler_attributes.h"
-#include "smart_io_rl.h"
+#include <linux/cgroup.h>
 #include "linux/blk_types.h"
 #include "system_context.h"
 #include "tp_binder.h"
@@ -30,7 +30,7 @@ bool is_hp_ioprio(u16 ioprio)
 
 bool is_vip_ioprio(u16 ioprio)
 {
-	return (IOPRIO_PRIO_HINT(ioprio) & SMART_IO_VIP_IOPRIO_HINT) || smart_io_rl_vip_action(ioprio);
+	return (IOPRIO_PRIO_HINT(ioprio) & SMART_IO_VIP_IOPRIO_HINT);
 }
 
 bool has_smart_ioprio_hint(u16 ioprio)
@@ -111,7 +111,7 @@ void mark_bio_rt(struct bio *bio)
 {
 	if (!fg_rt_mark)
 		return;
-	if (smart_io_rl_cpu_cgroup_class() != SMART_IO_RL_CGROUP_TOP_APP)
+	if (smart_io_cpu_cgroup_class() != SMART_IO_CGROUP_TOP_APP)
 		return;
 
 	bio->bi_ioprio = IOPRIO_PRIO_VALUE_HINT(IOPRIO_CLASS_RT, 0, IOPRIO_PRIO_HINT(bio->bi_ioprio));
@@ -246,4 +246,48 @@ void smart_io_mark_bio_write(struct bio *bio)
 	bio->bi_ioprio = set_private_hint(bio->bi_ioprio,
 		SMART_IO_HP_IOPRIO_HINT);
 	mark_bio_sched_exempt(bio);
+}
+u8 smart_io_cpu_cgroup_class(void)
+{
+	u8 result = SMART_IO_CGROUP_UNKNOWN;
+
+#ifdef CONFIG_CGROUP_SCHED
+	struct cgroup_subsys_state *css;
+	const char *name = NULL;
+
+	rcu_read_lock();
+	css = task_css(current, cpu_cgrp_id);
+	if (css && css->cgroup && css->cgroup->kn)
+		name = READ_ONCE(css->cgroup->kn->name);
+	if (name) {
+		if (!strcmp(name, "anibooster"))
+			result = SMART_IO_CGROUP_ANIBOOSTER;
+		else if (!strcmp(name, "background"))
+			result = SMART_IO_CGROUP_BACKGROUND;
+		else if (!strcmp(name, "background-l"))
+			result = SMART_IO_CGROUP_BACKGROUND_L;
+		else if (!strcmp(name, "camera-daemon"))
+			result = SMART_IO_CGROUP_CAMERA_DAEMON;
+		else if (!strcmp(name, "dex2oat"))
+			result = SMART_IO_CGROUP_DEX2OAT;
+		else if (!strcmp(name, "foreground"))
+			result = SMART_IO_CGROUP_FOREGROUND;
+		else if (!strcmp(name, "foreground-l"))
+			result = SMART_IO_CGROUP_FOREGROUND_L;
+		else if (!strcmp(name, "foreground_window"))
+			result = SMART_IO_CGROUP_FOREGROUND_WINDOW;
+		else if (!strcmp(name, "restricted"))
+			result = SMART_IO_CGROUP_RESTRICTED;
+		else if (!strcmp(name, "system-background"))
+			result = SMART_IO_CGROUP_SYSTEM_BACKGROUND;
+		else if (!strcmp(name, "system-background-h"))
+			result = SMART_IO_CGROUP_SYSTEM_BACKGROUND_H;
+		else if (!strcmp(name, "system-background-l"))
+			result = SMART_IO_CGROUP_SYSTEM_BACKGROUND_L;
+		else if (!strcmp(name, "top-app"))
+			result = SMART_IO_CGROUP_TOP_APP;
+	}
+	rcu_read_unlock();
+#endif
+	return result;
 }

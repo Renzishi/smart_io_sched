@@ -28,12 +28,10 @@
 #include "io_semantics.h"
 #include "io_lite_model.h"
 #include "keyio_s_state.h"
-#include "smart_io_rl.h"
 #include "smart_io_log.h"
 #include "smart_io_policy.h"
 #include "smart_io_prio_policy.h"
 #include "system_context.h"
-#include "smart_io_throttle.h"
 #include "trace_instance.h"
 #include "tp_pagecache_demo.h"
 #include "tool.h"
@@ -729,16 +727,9 @@ static void emit_raw_insert(const struct smart_io_event *evt,
 				     struct request *rq)
 {
 	char comm[TASK_COMM_LEN];
-	struct smart_io_rl_device_snapshot snapshot;
+	u32 tag_max = blk_queue_depth(rq->q);
 	u32 tag_used = 0;
-	u32 tag_max = 0;
-	bool have_snapshot;
 
-	have_snapshot = smart_io_throttle_get_rl_device_snapshot(rq, &snapshot);
-	if (have_snapshot) {
-		tag_used = snapshot.tag_used;
-		tag_max = snapshot.tag_max;
-	}
 	get_task_comm(comm, current);
 
 	if (evt->thread_role == ROLE_FIO) {
@@ -771,13 +762,8 @@ static void emit_raw_issue(const struct smart_io_event *evt,
 				    struct request *rq, bool new_record)
 {
 	u32 nr_bio = get_nr_bio(rq);
-	struct smart_io_rl_device_snapshot snapshot;
+	u32 tag_max = blk_queue_depth(rq->q);
 	u32 tag_used = 0;
-	u32 tag_max = 0;
-	if (smart_io_throttle_get_rl_device_snapshot(rq, &snapshot)) {
-		tag_used = snapshot.tag_used;
-		tag_max = snapshot.tag_max;
-	}
 
 	if (evt->thread_role == ROLE_FIO) {
 		smart_io_raw_emit("block_rq_issue: "
@@ -814,13 +800,8 @@ static void emit_raw_requeue(const struct smart_io_event *evt,
 				      struct request *rq)
 {
 	u32 nr_bio = get_nr_bio(rq);
-	struct smart_io_rl_device_snapshot snapshot;
+	u32 tag_max = blk_queue_depth(rq->q);
 	u32 tag_used = 0;
-	u32 tag_max = 0;
-	if (smart_io_throttle_get_rl_device_snapshot(rq, &snapshot)) {
-		tag_used = snapshot.tag_used;
-		tag_max = snapshot.tag_max;
-	}
 
 	if (evt->thread_role == ROLE_FIO) {
 		smart_io_raw_emit("block_rq_requeue: "
@@ -951,7 +932,6 @@ static void fill_record_from_current(struct rq_record *rec, struct request *rq,
 	uid_t fg_uid;
 	u32 scene;
 	char comm[TASK_COMM_LEN];
-	struct smart_io_rl_device_snapshot rl_device;
 
 	memset(evt, 0, sizeof(*evt));
 	smart_io_get_fg_ctx(&fg_uid, &scene);
@@ -966,14 +946,13 @@ static void fill_record_from_current(struct rq_record *rec, struct request *rq,
 	evt->scene_tag = scene;
 	evt->is_front = evt->uid == fg_uid;
 	evt->thread_role = match_thread_role(evt->uid, current->pid, current->tgid, comm, fg_uid);
-	evt->cpu_cgroup_class = smart_io_rl_cpu_cgroup_class();
+	evt->cpu_cgroup_class = smart_io_cpu_cgroup_class();
 	evt->direct_path = direct_path ? 1 : 0;
 	evt->io_op = encode_io_op(req_op(rq));
 	rec->data_bytes = blk_rq_bytes(rq);
 	evt->io_size_kb = blk_rq_bytes(rq) >> 10;
 	evt->sector = blk_rq_pos(rq);
 	evt->ioprio = req_get_ioprio(rq);
-	evt->sector_class = smart_io_throttle_get_rl_sector_class(rq);
 
 	if (evt->thread_role == ROLE_FIO)
 		return;
@@ -996,17 +975,7 @@ static void fill_record_from_current(struct rq_record *rec, struct request *rq,
 
 	}
 	evt->runqueue_len = get_runqueue_len();
-	if (smart_io_throttle_get_rl_device_snapshot(rq, &rl_device)) {
-		evt->r_flt = rl_device.r_flt;
-		evt->w_flt = rl_device.w_flt;
-		evt->r_wait = rl_device.r_wait;
-		evt->w_wait = rl_device.w_wait;
-		evt->tag_used = rl_device.tag_used;
-		evt->tag_max = rl_device.tag_max;
-		evt->r_lat_us = rl_device.r_lat_us;
-		evt->w_lat_us = rl_device.w_lat_us;
-	}
-
+	evt->tag_max = blk_queue_depth(rq->q);
 
 	if (raw_mode_enabled())
 		return;

@@ -10,30 +10,12 @@
 
 #include "keyio_s_state.h"
 #include "smart_io_log.h"
-#include "smart_io_rl.h"
 #include "system_context.h"
 #include "tp_sched.h"
 #include "trace_instance.h"
 #include "tool.h"
 
-/*
- * Main-thread (foreground app main thread) run-state observation for State v2
- * (RL 晋升四目标方案 §B2). The main thread is the thread of the foreground
- * UID whose pid == tgid (the thread-group leader); fg_main_pid is never used
- * for identity (it is written late/stale by the Android framework layer).
- *
- * Two independent concerns:
- *  1. Tracking for the live RL State: the block (S/D) interval start is
- *     recorded from the switch-out event and cleared on wakeup/switch-in.
- *     This runs whether or not raw printing is enabled, because the online
- *     State must keep updating while RL is used.
- *  2. Raw printing (gated by rawdata_trace): sched_switch out/in and
- *     sched_waking events with the fields the offline parser needs to
- *     reconstruct T_S/T_D/T_runnable. sched_waking is used (not sched_wakeup)
- *     because it is guaranteed to run in the waking context, so `current` is
- *     the waker; it also gives the correct wakeup timestamp for T_runnable
- *     (wakeup to switch-in).
- */
+/* Track foreground main-thread sleep for KeyIO and raw tracing. */
 static bool fg_main_thread_matches(struct task_struct *task)
 {
 	int fg_uid;
@@ -72,19 +54,10 @@ static void tp_sched_switch_cb(void *ignore, bool preempt,
 	next_main = fg_main_thread_matches(next);
 	prev_state_enum = smart_io_task_state_to_enum(prev_state);
 
-	/*
-	 * Track the main-thread block interval (always, not gated by print).
-	 * switch-out into S/D starts the interval; switch-in (or a preempt
-	 * out, prev_state RUNNING) ends/does-not-start it.
-	 */
-	if (prev_main) {
-		smart_io_rl_track_switch_out(prev_state, preempt);
+	if (prev_main)
 		keyio_s_main_event(prev, !preempt && prev_state == TASK_INTERRUPTIBLE);
-	}
-	if (next_main) {
-		smart_io_rl_track_switch_in();
+	if (next_main)
 		keyio_s_main_event(next, false);
-	}
 
 	if (!prev_main && !next_main)
 		return;
@@ -122,7 +95,6 @@ static void tp_sched_waking_cb(void *ignore, struct task_struct *task)
 		return;
 
 	/* End the block interval (always, not gated by print). */
-	smart_io_rl_track_wakeup();
 	keyio_s_main_event(task, false);
 
 	if (unlikely(atomic_read(&rawdata_trace_enabled) == 0))

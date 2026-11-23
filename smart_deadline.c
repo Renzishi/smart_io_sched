@@ -30,7 +30,6 @@
 #include <block/blk-mq-sched.h>
 
 #include "smart_deadline.h"
-#include "smart_io_rl.h"
 #include "io_semantics.h"
 #include "trace_instance.h"
 #include "smart_io_throttle.h"
@@ -182,7 +181,6 @@ struct io_stats_per_prio {
  * present on both sort_list[] and fifo_list[].
  */
 struct dd_per_prio {
-	struct smart_io_throttle_ctx *throttle;
 	struct list_head dispatch;
 	struct rb_root sort_list[DD_DIR_COUNT];
 	struct list_head fifo_list[DD_DIR_COUNT];
@@ -198,7 +196,7 @@ struct deadline_data {
 	 */
 
 	struct dd_per_prio per_prio[DD_PRIO_COUNT];
-	struct smart_io_throttle_ctx throttle;
+	struct smart_io_tokens tokens;
 
 	/* Data direction of latest dispatched request. */
 	enum dd_data_dir last_dir;
@@ -313,10 +311,7 @@ static void deadline_remove_request(struct request_queue *q,
 static void dd_request_merged(struct request_queue *q, struct request *req,
 			      enum elv_merge type)
 {
-	struct deadline_data *dd = q->elevator->elevator_data;
-	const enum dd_prio prio = (enum dd_prio)
-		smart_io_throttle_select_queue(req);
-	struct dd_per_prio *per_prio = &dd->per_prio[prio];
+	struct dd_per_prio *per_prio = req->elv.priv[0];
 
 	/*
 	 * if the merge was a front merge, we need to reposition request
@@ -325,7 +320,6 @@ static void dd_request_merged(struct request_queue *q, struct request *req,
 		elv_rb_del(deadline_rb_root(per_prio, req), req);
 		deadline_add_rq_rb(per_prio, req);
 	}
-	smart_io_throttle_update_request(&dd->throttle, req);
 }
 
 /*
@@ -335,15 +329,11 @@ static void dd_merged_requests(struct request_queue *q, struct request *req,
 			       struct request *next)
 {
 	struct deadline_data *dd = q->elevator->elevator_data;
-	const enum dd_prio prio = (enum dd_prio)
-		smart_io_throttle_select_queue(next);
-	struct dd_per_prio *per_prio = &dd->per_prio[prio];
+	struct dd_per_prio *per_prio = next->elv.priv[0];
 
 	lockdep_assert_held(&dd->lock);
 
-	smart_io_throttle_update_request(&dd->throttle, req);
-	smart_io_throttle_unqueue_request(&dd->throttle, next);
-	dd->per_prio[prio].stats.merged++;
+	per_prio->stats.merged++;
 
 	/*
 	 * if next expires before rq, assign its expire time to rq
@@ -352,8 +342,12 @@ static void dd_merged_requests(struct request_queue *q, struct request *req,
 	if (!list_empty(&req->queuelist) && !list_empty(&next->queuelist)) {
 		if (time_before((unsigned long)next->fifo_time,
 				(unsigned long)req->fifo_time)) {
-			if (per_prio->vip_tail[rq_data_dir(next)] == next)
-				per_prio->vip_tail[rq_data_dir(next)] = req;
+			struct request **tail = &per_prio->vip_tail[rq_data_dir(next)];
+
+			if (*tail == next)
+				*tail = req;
+			else if (*tail == req && req->queuelist.prev != &next->queuelist)
+				*tail = list_prev_entry(req, queuelist);
 			list_move(&req->queuelist, &next->queuelist);
 			req->fifo_time = next->fifo_time;
 		}
@@ -362,7 +356,7 @@ static void dd_merged_requests(struct request_queue *q, struct request *req,
 	/*
 	 * kill knowledge of next, this one is a goner
 	 */
-	deadline_remove_request(q, &dd->per_prio[prio], next);
+	deadline_remove_request(q, per_prio, next);
 }
 
 /*
@@ -451,638 +445,48 @@ static __maybe_unused bool started_after(struct deadline_data *dd, struct reques
  * deadline_dispatch_requests selects the best request according to
  * read/write expire, fifo_batch, etc and with a start time <= @latest_start.
  */
-#if 0 /* Deadline expiry, aging and policy selection are intentionally disabled. */
-static struct request *__dd_dispatch_request(struct deadline_data *dd,
-					     struct dd_per_prio *per_prio,
-					     unsigned long latest_start)
+/* Caller holds dd->lock. VIPs form a prefix of each FIFO. */
+static struct request *dd_hp_fifo_head(struct dd_per_prio *per_prio,
+				      enum dd_data_dir dir, bool vip)
 {
-	struct request *rq, *next_rq;
-	enum dd_data_dir data_dir;
-	enum dd_prio prio;
-	u8 ioprio_class;
+	struct list_head *head = &per_prio->fifo_list[dir];
+	struct request *tail = per_prio->vip_tail[dir];
+	struct list_head *node;
 
-	lockdep_assert_held(&dd->lock);
+	if (vip && !tail)
+		return NULL;
+	node = !vip && tail ? tail->queuelist.next : head->next;
+	return node == head ? NULL : list_entry(node, struct request, queuelist);
+}
 
-	if (!list_empty(&per_prio->dispatch)) {
-		rq = list_first_entry(&per_prio->dispatch, struct request,
+static struct request *dd_older_head(struct request *read_rq,
+				     struct request *write_rq)
+{
+	if (!read_rq)
+		return write_rq;
+	if (!write_rq)
+		return read_rq;
+	return time_before((unsigned long)read_rq->fifo_time,
+			   (unsigned long)write_rq->fifo_time) ? read_rq : write_rq;
+}
+
+static struct request *dd_peek_hp(struct dd_per_prio *per_prio,
+				  bool vip_ok, bool hp_ok)
+{
+	struct request *rq;
+
+	rq = list_first_entry_or_null(&per_prio->dispatch, struct request,
 				      queuelist);
-		if (started_after(dd, rq, latest_start))
-			return NULL;
-		list_del_init(&rq->queuelist);
-		data_dir = rq_data_dir(rq);
-		goto done;
-	}
-
-	/*
-	 * batches are currently reads XOR writes
-	 */
-	rq = deadline_next_request(dd, per_prio, dd->last_dir);
-	if (rq && dd->batching < dd->fifo_batch) {
-		/* we have a next request and are still entitled to batch */
-		data_dir = rq_data_dir(rq);
-		goto dispatch_request;
-	}
-
-	/*
-	 * at this point we are not running a batch. select the appropriate
-	 * data direction (read / write)
-	 */
-
-	if (!list_empty(&per_prio->fifo_list[DD_READ])) {
-		BUG_ON(RB_EMPTY_ROOT(&per_prio->sort_list[DD_READ]));
-
-		if (deadline_fifo_request(dd, per_prio, DD_WRITE) &&
-		    (dd->starved++ >= dd->writes_starved))
-			goto dispatch_writes;
-
-		data_dir = DD_READ;
-
-		goto dispatch_find_request;
-	}
-
-	/*
-	 * there are either no reads or writes have been starved
-	 */
-
-	if (!list_empty(&per_prio->fifo_list[DD_WRITE])) {
-dispatch_writes:
-		BUG_ON(RB_EMPTY_ROOT(&per_prio->sort_list[DD_WRITE]));
-
-		dd->starved = 0;
-
-		data_dir = DD_WRITE;
-
-		goto dispatch_find_request;
-	}
-
-	return NULL;
-
-dispatch_find_request:
-	/*
-	 * we are not running a batch, find best request for selected data_dir
-	 */
-	next_rq = deadline_next_request(dd, per_prio, data_dir);
-	if (deadline_check_fifo(per_prio, data_dir) || !next_rq) {
-		/*
-		 * A deadline has expired, the last request was in the other
-		 * direction, or we have run out of higher-sectored requests.
-		 * Start again from the request with the earliest expiry time.
-		 */
-		rq = deadline_fifo_request(dd, per_prio, data_dir);
-	} else {
-		/*
-		 * The last req was the same dir and we have a next request in
-		 * sort order. No expired requests so continue on from here.
-		 */
-		rq = next_rq;
-	}
-
-	if (!rq)
-		return NULL;
-
-	dd->last_dir = data_dir;
-	dd->batching = 0;
-
-dispatch_request:
-	if (started_after(dd, rq, latest_start))
-		return NULL;
-
-	/*
-	 * rq is the selected appropriate request.
-	 */
-	dd->batching++;
-	deadline_move_request(dd, per_prio, rq);
-done:
-	ioprio_class = dd_rq_ioclass(rq);
-	prio = ioprio_class_to_prio[ioprio_class];
-	dd->per_prio[prio].latest_pos[data_dir] = blk_rq_pos(rq);
-	dd->per_prio[prio].stats.dispatched++;
-	rq->rq_flags |= RQF_STARTED;
-	return rq;
-}
-
-struct dd_candidate {
-	struct request *rq;
-	struct dd_per_prio *per_prio;
-	bool from_dispatch;
-};
-
-static struct request *dd_find_class_in_list(struct list_head *list,
-					      enum smart_io_rq_class class,
-					      struct deadline_data *dd,
-					      bool require_seq,
-					      unsigned int *budget)
-{
-	struct request *rq;
-
-	list_for_each_entry(rq, list, queuelist) {
-		if (!*budget)
-			return NULL;
-		(*budget)--;
-		if (smart_io_throttle_rq_class(rq) != class)
-			continue;
-		if (require_seq &&
-		    !smart_io_throttle_seq_match(&dd->throttle, rq))
-			continue;
+	if (rq && (is_vip_request(rq) ? vip_ok : hp_ok))
 		return rq;
-	}
-
-	return NULL;
-}
-
-static bool dd_find_class_candidate(struct deadline_data *dd,
-				    enum smart_io_rq_class class,
-				    bool require_seq,
-				    struct dd_candidate *candidate)
-{
-	unsigned int budget = smart_io_throttle_scan_budget(&dd->throttle);
-	enum dd_prio prio;
-	struct request *read_rq;
-	struct request *write_rq;
-
-	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
-		read_rq = dd_find_class_in_list(&dd->per_prio[prio].dispatch,
-							class, dd, require_seq, &budget);
-		if (read_rq) {
-			candidate->rq = read_rq;
-			candidate->per_prio = &dd->per_prio[prio];
-			candidate->from_dispatch = true;
-			return true;
-		}
-	}
-
-	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
-		read_rq = dd_find_class_in_list(
-			&dd->per_prio[prio].fifo_list[DD_READ], class, dd,
-			require_seq, &budget);
-		write_rq = dd_find_class_in_list(
-			&dd->per_prio[prio].fifo_list[DD_WRITE], class, dd,
-			require_seq, &budget);
-		if (!read_rq && !write_rq)
-			continue;
-		candidate->rq = !read_rq ? write_rq : !write_rq ? read_rq :
-			time_before((unsigned long)read_rq->fifo_time,
-				    (unsigned long)write_rq->fifo_time) ?
-			read_rq : write_rq;
-		candidate->per_prio = &dd->per_prio[prio];
-		candidate->from_dispatch = false;
-		return true;
-	}
-
-	return false;
-}
-
-static void dd_consider_small_candidate(struct list_head *list,
-					 struct dd_per_prio *per_prio,
-					 bool from_dispatch,
-					 unsigned int *budget,
-					 struct dd_candidate *candidate,
-					 bool *found, unsigned int *smallest)
-{
-	struct request *rq;
-
-	list_for_each_entry(rq, list, queuelist) {
-		unsigned int bytes;
-
-		if (!*budget)
-			return;
-		(*budget)--;
-		if (smart_io_throttle_rq_class(rq) != SMART_IO_RQ_BACKGROUND)
-			continue;
-		bytes = blk_rq_bytes(rq);
-		if (*found && bytes >= *smallest)
-			continue;
-		*found = true;
-		*smallest = bytes;
-		candidate->rq = rq;
-		candidate->per_prio = per_prio;
-		candidate->from_dispatch = from_dispatch;
-	}
-}
-
-static bool dd_find_small_background(struct deadline_data *dd,
-				     struct dd_candidate *candidate)
-{
-	unsigned int budget = smart_io_throttle_scan_budget(&dd->throttle);
-	unsigned int smallest = 0;
-	bool found = false;
-	enum dd_prio prio;
-
-	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
-		dd_consider_small_candidate(&dd->per_prio[prio].dispatch,
-						    &dd->per_prio[prio], true,
-						    &budget, candidate, &found, &smallest);
-	}
-	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
-		dd_consider_small_candidate(&dd->per_prio[prio].fifo_list[DD_READ],
-						    &dd->per_prio[prio], false,
-						    &budget, candidate, &found, &smallest);
-		dd_consider_small_candidate(&dd->per_prio[prio].fifo_list[DD_WRITE],
-						    &dd->per_prio[prio], false,
-						    &budget, candidate, &found, &smallest);
-	}
-
-	return found;
-}
-
-static void dd_consider_expired_background(struct list_head *list,
-					    struct dd_per_prio *per_prio,
-					    bool from_dispatch,
-					    struct deadline_data *dd,
-					    u64 now_ns,
-					    unsigned int *budget,
-					    struct dd_candidate *candidate,
-					    bool *found,
-					    u64 *oldest_ts_ns)
-{
-	struct request *rq;
-
-	list_for_each_entry(rq, list, queuelist) {
-		u64 queued_ts_ns;
-
-		if (!*budget)
-			return;
-		(*budget)--;
-		if (!smart_io_throttle_background_deadline_expired(
-				&dd->throttle, rq, now_ns, &queued_ts_ns))
-			continue;
-		if (*found && queued_ts_ns >= *oldest_ts_ns)
-			continue;
-		*found = true;
-		*oldest_ts_ns = queued_ts_ns;
-		candidate->rq = rq;
-		candidate->per_prio = per_prio;
-		candidate->from_dispatch = from_dispatch;
-	}
-}
-
-static bool dd_find_expired_background(struct deadline_data *dd, u64 now_ns,
-				       struct dd_candidate *candidate)
-{
-	unsigned int budget = smart_io_throttle_scan_budget(&dd->throttle);
-	u64 oldest_ts_ns = 0;
-	bool found = false;
-	enum dd_prio prio;
-
-	if (!smart_io_throttle_deadline_escape_available(&dd->throttle))
-		return false;
-	for (prio = 0; prio <= DD_PRIO_MAX; prio++)
-		dd_consider_expired_background(&dd->per_prio[prio].dispatch,
-					       &dd->per_prio[prio], true, dd,
-					       now_ns, &budget, candidate,
-					       &found, &oldest_ts_ns);
-	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
-		dd_consider_expired_background(
-			&dd->per_prio[prio].fifo_list[DD_READ],
-			&dd->per_prio[prio], false, dd, now_ns, &budget,
-			candidate, &found, &oldest_ts_ns);
-		dd_consider_expired_background(
-			&dd->per_prio[prio].fifo_list[DD_WRITE],
-			&dd->per_prio[prio], false, dd, now_ns, &budget,
-			candidate, &found, &oldest_ts_ns);
-	}
-
-	return found;
-}
-
-static struct request *dd_dispatch_candidate(struct deadline_data *dd,
-					       struct dd_candidate *candidate)
-{
-	struct request *rq = candidate->rq;
-	struct dd_per_prio *per_prio = candidate->per_prio;
-	enum dd_data_dir data_dir = rq_data_dir(rq);
-
-	if (candidate->from_dispatch)
-		list_del_init(&rq->queuelist);
-	else
-		deadline_move_request(dd, per_prio, rq);
-	dd->last_dir = data_dir;
-	dd->batching = 1;
-	per_prio->latest_pos[data_dir] = blk_rq_pos(rq);
-	per_prio->stats.dispatched++;
-	rq->rq_flags |= RQF_STARTED;
-	return rq;
-}
-
-static struct request *dd_dispatch_class(struct deadline_data *dd,
-					 enum smart_io_rq_class class,
-					 bool require_seq)
-{
-	struct dd_candidate candidate;
-
-	if (!dd_find_class_candidate(dd, class, require_seq, &candidate))
-		return NULL;
-	return dd_dispatch_candidate(dd, &candidate);
-}
-
-static struct request *dd_dispatch_background_policy(
-		struct deadline_data *dd, enum smart_io_dispatch_policy policy,
-		enum smart_io_dispatch_selection *selection)
-{
-	struct dd_candidate candidate;
-
-	if (policy == SMART_IO_DISPATCH_SMALL &&
-	    dd_find_small_background(dd, &candidate)) {
-		*selection = SMART_IO_SELECTION_SMALL;
-		return dd_dispatch_candidate(dd, &candidate);
-	}
-	if (policy == SMART_IO_DISPATCH_SEQ) {
-		if (dd_find_class_candidate(dd, SMART_IO_RQ_BACKGROUND, true,
-					    &candidate)) {
-			*selection = SMART_IO_SELECTION_SEQ_HIT;
-			return dd_dispatch_candidate(dd, &candidate);
-		}
-		*selection = SMART_IO_SELECTION_SEQ_FALLBACK;
-	}
-	return NULL;
-}
-
-/*
- * Check whether there are any requests with priority other than DD_RT_PRIO
- * that were inserted more than prio_aging_expire jiffies ago.
- */
-static struct request *dd_dispatch_prio_aged_requests(struct deadline_data *dd,
-						      unsigned long now,
-						      enum dd_prio first_prio)
-{
-	struct request *rq;
-	enum dd_prio prio;
-	int prio_cnt;
-
-	lockdep_assert_held(&dd->lock);
-
-	prio_cnt = 0;
-	for (prio = first_prio; prio <= DD_PRIO_MAX; prio++)
-		prio_cnt += !!dd_queued(dd, prio);
-	if (prio_cnt < 2)
-		return NULL;
-
-	for (prio = first_prio; prio <= DD_PRIO_MAX; prio++) {
-		rq = __dd_dispatch_request(dd, &dd->per_prio[prio],
-					   now - dd->prio_aging_expire);
+	if (vip_ok) {
+		rq = dd_older_head(dd_hp_fifo_head(per_prio, DD_READ, true),
+				   dd_hp_fifo_head(per_prio, DD_WRITE, true));
 		if (rq)
 			return rq;
 	}
-
-	return NULL;
-}
-
-/*
- * Called from blk_mq_run_hw_queue() -> __blk_mq_sched_dispatch_requests().
- *
- * One confusing aspect here is that we get called for a specific
- * hardware queue, but we may return a request that is for a
- * different hardware queue. This is because mq-deadline has shared
- * state for all hardware queues, in terms of sorting, FIFOs, etc.
- */
-static struct request *dd_dispatch_request(struct blk_mq_hw_ctx *hctx)
-{
-	struct deadline_data *dd = hctx->queue->elevator->elevator_data;
-	const unsigned long now = jiffies;
-	struct dd_candidate deadline_candidate;
-	struct request *rq = NULL;
-	enum dd_prio prio;
-	enum smart_io_dispatch_policy policy;
-	enum smart_io_dispatch_selection selection =
-		SMART_IO_SELECTION_BACKGROUND_BASELINE;
-	bool controlled_work;
-
-	smart_io_throttle_dispatch_model_if_needed(&dd->throttle);
-	spin_lock(&dd->lock);
-	if (!smart_io_throttle_enabled()) {
-		rq = dd_dispatch_prio_aged_requests(dd, now, DD_RT_PRIO);
-		if (rq)
-			goto account;
-		for (prio = DD_RT_PRIO; prio <= DD_PRIO_MAX; prio++) {
-			rq = __dd_dispatch_request(dd, &dd->per_prio[prio], now);
-			if (rq || dd_queued(dd, prio))
-				break;
-		}
-		goto account;
-	}
-
-	rq = dd_dispatch_class(dd, SMART_IO_RQ_FOREGROUND, false);
-	if (rq) {
-		selection = SMART_IO_SELECTION_FOREGROUND_FIFO;
-		goto account;
-	}
-
-	if (smart_io_throttle_has_pending(&dd->throttle,
-					 SMART_IO_RQ_BACKGROUND) &&
-	    smart_io_throttle_background_allowed(&dd->throttle) &&
-	    dd_find_expired_background(dd, ktime_get_boottime_ns(),
-					 &deadline_candidate)) {
-		rq = dd_dispatch_candidate(dd, &deadline_candidate);
-		selection = SMART_IO_SELECTION_BACKGROUND_DEADLINE;
-		goto account;
-	}
-
-	controlled_work = smart_io_throttle_has_pending(
-		&dd->throttle, SMART_IO_RQ_BACKGROUND);
-	if (!controlled_work ||
-	    !smart_io_throttle_background_allowed(&dd->throttle))
-		goto unlock;
-
-	policy = smart_io_throttle_effective_policy(&dd->throttle);
-	rq = dd_dispatch_background_policy(dd, policy, &selection);
-	if (rq)
-		goto account;
-
-	rq = dd_dispatch_prio_aged_requests(dd, now, DD_RT_PRIO);
-	if (rq)
-		goto account;
-
-	/*
-	 * Next, dispatch requests in priority order. Ignore lower priority
-	 * requests if any higher priority requests are pending.
-	 */
-	for (prio = DD_RT_PRIO; prio <= DD_PRIO_MAX; prio++) {
-		rq = __dd_dispatch_request(dd, &dd->per_prio[prio], now);
-		if (rq || dd_queued(dd, prio))
-			break;
-	}
-
-account:
-	if (rq)
-		smart_io_throttle_account_dispatch(&dd->throttle, rq, selection);
-
-unlock:
-	spin_unlock(&dd->lock);
-
-	return rq;
-}
-#endif
-
-static struct request *dd_dispatch_fifo(struct deadline_data *dd,
-					struct dd_per_prio *per_prio)
-{
-	struct request *rq;
-	struct request *read_rq;
-	struct request *write_rq;
-	struct request *vip_read_rq;
-	struct request *vip_write_rq;
-	u64 vip_read_id;
-	u64 vip_write_id;
-
-	if (!list_empty(&per_prio->dispatch)) {
-		rq = list_first_entry(&per_prio->dispatch, struct request,
-					queuelist);
-	} else {
-		vip_read_rq = list_first_entry_or_null(
-			&per_prio->fifo_list[DD_READ], struct request, queuelist);
-		if (vip_read_rq &&
-		    !is_vip_request(vip_read_rq))
-			vip_read_rq = NULL;
-		vip_write_rq = list_first_entry_or_null(
-			&per_prio->fifo_list[DD_WRITE], struct request, queuelist);
-		if (vip_write_rq &&
-		    !is_vip_request(vip_write_rq))
-			vip_write_rq = NULL;
-		if (vip_read_rq || vip_write_rq) {
-			if (!vip_read_rq)
-				rq = vip_write_rq;
-			else if (!vip_write_rq)
-				rq = vip_read_rq;
-			else {
-				vip_read_id = smart_io_throttle_request_id(vip_read_rq);
-				vip_write_id = smart_io_throttle_request_id(vip_write_rq);
-				rq = vip_read_id && vip_write_id ?
-					vip_read_id < vip_write_id ? vip_read_rq :
-					vip_write_rq :
-					time_before((unsigned long)vip_read_rq->fifo_time,
-						    (unsigned long)vip_write_rq->fifo_time) ?
-					vip_read_rq : vip_write_rq;
-			}
-		} else {
-			read_rq = list_first_entry_or_null(
-				&per_prio->fifo_list[DD_READ], struct request,
-				queuelist);
-			write_rq = list_first_entry_or_null(
-				&per_prio->fifo_list[DD_WRITE], struct request,
-				queuelist);
-			if (!read_rq)
-				rq = write_rq;
-			else if (!write_rq)
-				rq = read_rq;
-			else
-				rq = time_before((unsigned long)read_rq->fifo_time,
-						 (unsigned long)write_rq->fifo_time) ?
-					read_rq : write_rq;
-		}
-	}
-	if (!rq)
-		return NULL;
-
-	deadline_move_request(dd, per_prio, rq);
-	per_prio->stats.dispatched++;
-	rq->rq_flags |= RQF_STARTED;
-	return rq;
-}
-
-/*
- * Token-aware dispatch for the HP priority queue. The HP queue holds both VIP
- * (UX reads) and non-VIP (foreground regular reads) requests; each has its own
- * in-flight token cap (vip_ok / nonvip_ok). A request whose class is at its
- * cap is skipped so a capped VIP at the head does not head-of-line-block a
- * dispatchable non-VIP behind it. hpw_ok is the separate cap on HP-queue
- * writes (the foreground SYNC writes): when it is false the whole write side of
- * the queue is skipped, so a capped write never blocks the reads behind it.
- * Selection otherwise mirrors dd_dispatch_fifo(). Caller holds dd->lock.
- */
-static struct request *dd_dispatch_hp(struct deadline_data *dd,
-				      struct dd_per_prio *per_prio,
-				      bool vip_ok, bool nonvip_ok,
-				      bool hpw_ok)
-{
-	struct request *rq;
-	struct list_head *pos;
-
-	if (!vip_ok && !nonvip_ok)
-		return NULL;
-
-	/* Head-inserted request (BLK_MQ_INSERT_AT_HEAD): honor its class. */
-	if (!list_empty(&per_prio->dispatch)) {
-		rq = list_first_entry(&per_prio->dispatch, struct request,
-				      queuelist);
-		if ((hpw_ok || !op_is_write(req_op(rq))) &&
-		    ((is_vip_request(rq) && vip_ok) ||
-		     (!is_vip_request(rq) && nonvip_ok)))
-			goto selected;
-	}
-
-	/* A VIP at the head of the read/write fifo (highest priority). */
-	if (vip_ok) {
-		struct request *vr =
-			list_first_entry_or_null(&per_prio->fifo_list[DD_READ],
-				struct request, queuelist);
-		struct request *vw =
-			list_first_entry_or_null(&per_prio->fifo_list[DD_WRITE],
-				struct request, queuelist);
-		u64 vr_id, vw_id;
-
-		if (vr && !is_vip_request(vr))
-			vr = NULL;
-		if (vw && (!is_vip_request(vw) ||
-			   (!hpw_ok && op_is_write(req_op(vw)))))
-			vw = NULL;
-		if (vr || vw) {
-			if (!vr)
-				rq = vw;
-			else if (!vw)
-				rq = vr;
-			else {
-				vr_id = smart_io_throttle_request_id(vr);
-				vw_id = smart_io_throttle_request_id(vw);
-				rq = vr_id && vw_id ?
-					vr_id < vw_id ? vr : vw :
-					time_before((unsigned long)vr->fifo_time,
-						    (unsigned long)vw->fifo_time) ?
-						vr : vw;
-			}
-			goto selected;
-		}
-	}
-
-	/* First non-VIP in the read/write fifo (skip any leading VIPs). */
-	if (nonvip_ok) {
-		struct request *r = NULL, *w = NULL;
-
-		list_for_each(pos, &per_prio->fifo_list[DD_READ]) {
-			rq = list_entry(pos, struct request, queuelist);
-			if (!is_vip_request(rq)) {
-				r = rq;
-				break;
-			}
-		}
-		if (hpw_ok) {
-			list_for_each(pos, &per_prio->fifo_list[DD_WRITE]) {
-				rq = list_entry(pos, struct request, queuelist);
-				if (!is_vip_request(rq)) {
-					w = rq;
-					break;
-				}
-			}
-		}
-		if (r || w) {
-			if (!r)
-				rq = w;
-			else if (!w)
-				rq = r;
-			else
-				rq = time_before((unsigned long)r->fifo_time,
-						 (unsigned long)w->fifo_time) ?
-					r : w;
-			goto selected;
-		}
-	}
-
-	return NULL;
-
-selected:
-	deadline_move_request(dd, per_prio, rq);
-	per_prio->stats.dispatched++;
-	rq->rq_flags |= RQF_STARTED;
-	return rq;
+	return hp_ok ? dd_older_head(dd_hp_fifo_head(per_prio, DD_READ, false),
+				     dd_hp_fifo_head(per_prio, DD_WRITE, false)) : NULL;
 }
 
 static void dd_insert_fifo_request(struct dd_per_prio *per_prio,
@@ -1105,138 +509,66 @@ static void dd_insert_fifo_request(struct dd_per_prio *per_prio,
 	per_prio->vip_tail[data_dir] = rq;
 }
 
-/*
- * Fast-path head dispatch for the no-throttle case. The HP fifo keeps VIP
- * requests at the head (dd_insert_fifo_request), so dispatching the head of
- * the read/write fifo already honors VIP-before-HP ordering without the token
- * checks or the non-VIP list scan done by dd_dispatch_hp(). Head-inserted
- * requests (BLK_MQ_INSERT_AT_HEAD) still take precedence via the dispatch
- * list. Equivalent to dd_dispatch_hp() with both token classes open.
- * Caller holds dd->lock.
- */
-/*
- * Head of one prio queue without dispatching it: the requeue list wins, otherwise
- * the older of the read/write fifo heads. With allow_write off the write fifo is
- * ignored, so a caller can skip a queue whose writes are currently capped.
- * Caller holds dd->lock.
- */
-static struct request *dd_peek_head(struct dd_per_prio *per_prio,
-				    bool allow_write)
+/* Head-inserted requests precede the ordinary FIFO heads. */
+static struct request *dd_peek_head(struct dd_per_prio *per_prio)
 {
-	struct request *rq, *read_rq, *write_rq;
+	struct request *rq;
 
 	rq = list_first_entry_or_null(&per_prio->dispatch, struct request,
 				      queuelist);
 	if (rq)
 		return rq;
-
-	read_rq = list_first_entry_or_null(&per_prio->fifo_list[DD_READ],
-					   struct request, queuelist);
-	write_rq = allow_write ?
-		list_first_entry_or_null(&per_prio->fifo_list[DD_WRITE],
-					 struct request, queuelist) : NULL;
-	if (!read_rq)
-		return write_rq;
-	if (!write_rq)
-		return read_rq;
-	return time_before((unsigned long)read_rq->fifo_time,
-			   (unsigned long)write_rq->fifo_time) ?
-		read_rq : write_rq;
-}
-
-static struct request *dd_dispatch_head(struct deadline_data *dd,
-					struct dd_per_prio *per_prio,
-					bool allow_write)
-{
-	struct request *rq = dd_peek_head(per_prio, allow_write);
-
-	if (!rq)
-		return NULL;
-
-	deadline_move_request(dd, per_prio, rq);
-	per_prio->stats.dispatched++;
-	rq->rq_flags |= RQF_STARTED;
-	return rq;
-}
-
-static struct request *dd_dispatch_bg(struct deadline_data *dd,
-				      bool throttled)
-{
-	struct dd_per_prio *rt = &dd->per_prio[DD_RT_PRIO];
-	struct dd_per_prio *be = &dd->per_prio[DD_BE_PRIO];
-	enum dd_prio order[2] = { DD_RT_PRIO, DD_BE_PRIO };
-	struct request *rt_head = dd_peek_head(rt, true);
-	struct request *be_head = dd_peek_head(be, true);
-	int i;
-
-	/* Older head first; ties go to writes. */
-	if (rt_head && be_head &&
-	    time_before_eq((unsigned long)be_head->fifo_time,
-			   (unsigned long)rt_head->fifo_time)) {
-		order[0] = DD_BE_PRIO;
-		order[1] = DD_RT_PRIO;
-	}
-
-	for (i = 0; i < 2; i++) {
-		enum dd_prio prio = order[i];
-		struct dd_per_prio *per_prio = prio == DD_RT_PRIO ? rt : be;
-
-		if (throttled && !smart_io_throttle_non_hp_allowed(
-				&dd->throttle,
-				prio == DD_RT_PRIO ? SMART_IO_QUEUE_RT :
-						     SMART_IO_QUEUE_BE))
-			continue;
-
-		if (throttled) {
-			struct request *rq = dd_dispatch_fifo(dd, per_prio);
-
-			if (rq)
-				return rq;
-		} else {
-			struct request *rq = dd_dispatch_head(dd, per_prio,
-							      true);
-
-			if (rq)
-				return rq;
-		}
-	}
-
-	return NULL;
+	return dd_older_head(list_first_entry_or_null(&per_prio->fifo_list[DD_READ],
+						     struct request, queuelist),
+			     list_first_entry_or_null(&per_prio->fifo_list[DD_WRITE],
+						      struct request, queuelist));
 }
 
 static struct request *dd_dispatch_request(struct blk_mq_hw_ctx *hctx)
 {
 	struct deadline_data *dd = hctx->queue->elevator->elevator_data;
-	struct request *rq = NULL;
-	bool vip_ok, nonvip_ok;
-	bool hpw_ok = smart_io_throttle_hp_write_allowed(&dd->throttle);
-	enum smart_io_dispatch_selection selection =
-		SMART_IO_SELECTION_BACKGROUND_BASELINE;
+	struct dd_per_prio *per_prio = &dd->per_prio[DD_HP_PRIO];
+	struct smart_io_tokens *tokens = &dd->tokens;
+	enum smart_io_token_class cls;
+	unsigned int mask;
+	struct request *rq;
 
-	smart_io_throttle_dispatch_model_if_needed(&dd->throttle);
 	spin_lock(&dd->lock);
-	if (!smart_io_throttle_enabled()) {
-		/*
-		 * No in-flight tokens: dispatch the head of each queue in
-		 * HP -> (RT|BE) order. VIP requests already sit at the HP
-		 * fifo head, so this skips the token check and the list scan
-		 * with identical ordering.
-		 */
-		rq = dd_dispatch_head(dd, &dd->per_prio[DD_HP_PRIO], hpw_ok);
-		if (!rq)
-			rq = dd_dispatch_bg(dd, false);
+	mask = smart_io_tokens_mask(tokens);
+	if (mask & (BIT(SMART_IO_TOKEN_VIP) | BIT(SMART_IO_TOKEN_HP)))
+		rq = dd_peek_hp(per_prio,
+				smart_io_token_available(tokens, SMART_IO_TOKEN_VIP),
+				smart_io_token_available(tokens, SMART_IO_TOKEN_HP));
+	else
+		rq = dd_peek_head(per_prio);
+	if (rq) {
+		if (mask & (BIT(SMART_IO_TOKEN_VIP) | BIT(SMART_IO_TOKEN_HP)))
+			cls = is_vip_request(rq) ? SMART_IO_TOKEN_VIP : SMART_IO_TOKEN_HP;
+		else
+			goto selected;
 	} else {
-		smart_io_throttle_hp_token_state(&dd->throttle, &vip_ok,
-						  &nonvip_ok);
-		rq = dd_dispatch_hp(dd, &dd->per_prio[DD_HP_PRIO], vip_ok,
-				    nonvip_ok, hpw_ok);
-		if (!rq)
-			rq = dd_dispatch_bg(dd, true);
-	}
-	if (rq)
-		smart_io_throttle_account_dispatch(&dd->throttle, rq, selection);
-	spin_unlock(&dd->lock);
+		struct request *rd = NULL, *wr = NULL;
 
+		if (!(mask & BIT(SMART_IO_TOKEN_RT)) ||
+		    smart_io_token_available(tokens, SMART_IO_TOKEN_RT))
+			rd = dd_peek_head(&dd->per_prio[DD_RT_PRIO]);
+		if (!(mask & BIT(SMART_IO_TOKEN_BE)) ||
+		    smart_io_token_available(tokens, SMART_IO_TOKEN_BE))
+			wr = dd_peek_head(&dd->per_prio[DD_BE_PRIO]);
+		rq = dd_older_head(rd, wr);
+		if (!rq)
+			goto unlock;
+		cls = rq == rd ? SMART_IO_TOKEN_RT : SMART_IO_TOKEN_BE;
+		per_prio = &dd->per_prio[rq == rd ? DD_RT_PRIO : DD_BE_PRIO];
+	}
+	if (mask & BIT(cls))
+		smart_io_token_take(tokens, rq, cls);
+selected:
+	deadline_move_request(dd, per_prio, rq);
+	per_prio->stats.dispatched++;
+	rq->rq_flags |= RQF_STARTED;
+unlock:
+	spin_unlock(&dd->lock);
 	return rq;
 }
 
@@ -1313,7 +645,7 @@ static void dd_exit_sched(struct elevator_queue *e)
 	struct deadline_data *dd = e->elevator_data;
 	enum dd_prio prio;
 
-	smart_io_throttle_queue_exit(&dd->throttle);
+	smart_io_tokens_exit(&dd->tokens);
 
 	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
 		struct dd_per_prio *per_prio = &dd->per_prio[prio];
@@ -1359,7 +691,6 @@ static int dd_init_sched(struct request_queue *q, struct elevator_type *e)
 	for (prio = 0; prio <= DD_PRIO_MAX; prio++) {
 		struct dd_per_prio *per_prio = &dd->per_prio[prio];
 
-		per_prio->throttle = &dd->throttle;
 		INIT_LIST_HEAD(&per_prio->dispatch);
 		INIT_LIST_HEAD(&per_prio->fifo_list[DD_READ]);
 		INIT_LIST_HEAD(&per_prio->fifo_list[DD_WRITE]);
@@ -1378,14 +709,10 @@ static int dd_init_sched(struct request_queue *q, struct elevator_type *e)
 	/* We dispatch from request queue wide instead of hw queue */
 	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
 
-	ret = smart_io_throttle_queue_init(&dd->throttle, q);
-	if (ret)
-		goto free_dd;
 	q->elevator = eq;
+	smart_io_tokens_init(&dd->tokens, q, &dd->lock);
 	return 0;
 
-free_dd:
-	kfree(dd);
 put_eq:
 	kobject_put(&eq->kobj);
 	return ret;
@@ -1459,16 +786,8 @@ static void dd_insert_request(struct blk_mq_hw_ctx *hctx, struct request *rq,
 
 	lockdep_assert_held(&dd->lock);
 
-	/*
-	 * RL request-level priority must run before queue selection so the
-	 * chosen action is reflected in the queue chosen and the insert trace.
-	 * No-op (fixed path) for non-READ and protected requests, or when RL
-	 * is disabled.
-	 */
-	smart_io_rl_classify_request(rq);
 	/* Must run before the queue class is latched below. */
 	keyio_sample = smart_io_keyio_decide(rq);
-	smart_io_throttle_classify_request(&dd->throttle, rq);
 	prio = (enum dd_prio)smart_io_throttle_select_queue(rq);
 	per_prio = &dd->per_prio[prio];
 	if (!rq->elv.priv[0])
@@ -1514,7 +833,7 @@ static void dd_insert_requests(struct blk_mq_hw_ctx *hctx,
 	struct request_queue *q = hctx->queue;
 	struct deadline_data *dd = q->elevator->elevator_data;
 	LIST_HEAD(free);
-	bool inserted_inline = false;
+	bool inserted_inline = false, wake = false;
 
 	spin_lock(&dd->lock);
 	while (!list_empty(list)) {
@@ -1522,6 +841,8 @@ static void dd_insert_requests(struct blk_mq_hw_ctx *hctx,
 
 		rq = list_first_entry(list, struct request, queuelist);
 		list_del_init(&rq->queuelist);
+		/* Driver retries that bypass this callback keep their token. */
+		wake |= smart_io_token_put(&dd->tokens, rq);
 		if (dd_should_inline_dispatch(rq))
 			inserted_inline = true;
 		dd_insert_request(hctx, rq, flags, &free);
@@ -1538,13 +859,15 @@ static void dd_insert_requests(struct blk_mq_hw_ctx *hctx,
 	 */
 	if (inserted_inline && dd_can_inline_dispatch(hctx))
 		blk_mq_run_hw_queue(hctx, false);
+	if (wake)
+		blk_mq_run_hw_queues(q, true);
 }
 
 /* Callback from inside blk_mq_rq_ctx_init(). */
 static void dd_prepare_request(struct request *rq)
 {
 	rq->elv.priv[0] = NULL;
-	smart_io_throttle_prepare_request(rq);
+	rq->elv.priv[1] = NULL;
 }
 
 /*
@@ -1553,13 +876,10 @@ static void dd_prepare_request(struct request *rq)
 static void dd_finish_request(struct request *rq)
 {
 	struct dd_per_prio *per_prio = rq->elv.priv[0];
-	struct smart_io_throttle_ctx *throttle = per_prio ?
-		per_prio->throttle : NULL;
+	struct deadline_data *dd = rq->q->elevator->elevator_data;
 
-	if (!throttle && rq->q && rq->q->elevator)
-		throttle = &((struct deadline_data *)
-			rq->q->elevator->elevator_data)->throttle;
-	smart_io_throttle_finish_request(throttle, rq);
+	if (smart_io_token_put(&dd->tokens, rq))
+		blk_mq_run_hw_queues(rq->q, true);
 
 	/*
 	 * The block layer core may call dd_finish_request() without having
@@ -1574,25 +894,30 @@ static void dd_finish_request(struct request *rq)
 static bool dd_has_work(struct blk_mq_hw_ctx *hctx)
 {
 	struct deadline_data *dd = hctx->queue->elevator->elevator_data;
+	const unsigned int mask = smart_io_tokens_mask(&dd->tokens);
+	struct dd_per_prio *hp = &dd->per_prio[DD_HP_PRIO];
 
-	if (!smart_io_throttle_enabled()) {
-		enum dd_prio prio;
+	if (dd_has_work_for_prio(hp)) {
+		bool ready;
 
-		for (prio = 0; prio <= DD_PRIO_MAX; prio++)
-			if (dd_has_work_for_prio(&dd->per_prio[prio]))
-				return true;
-		return false;
+		if (!(mask & (BIT(SMART_IO_TOKEN_VIP) | BIT(SMART_IO_TOKEN_HP))))
+			return true;
+		/* The hint may be called while the queue lock is busy. */
+		if (!spin_trylock(&dd->lock))
+			return true;
+		ready = dd_peek_hp(hp,
+			smart_io_token_available(&dd->tokens, SMART_IO_TOKEN_VIP),
+			smart_io_token_available(&dd->tokens, SMART_IO_TOKEN_HP)) != NULL;
+		spin_unlock(&dd->lock);
+		if (ready)
+			return true;
 	}
-	if (smart_io_throttle_model_dispatch_needed(&dd->throttle))
-		return true;
-	if (dd_has_work_for_prio(&dd->per_prio[DD_HP_PRIO]))
-		return true;
-	if (!dd_has_work_for_prio(&dd->per_prio[DD_RT_PRIO]) &&
-	    !dd_has_work_for_prio(&dd->per_prio[DD_BE_PRIO]))
-		return false;
-
-	return smart_io_throttle_non_hp_allowed(&dd->throttle, SMART_IO_QUEUE_RT) ||
-		smart_io_throttle_non_hp_allowed(&dd->throttle, SMART_IO_QUEUE_BE);
+	return (dd_has_work_for_prio(&dd->per_prio[DD_RT_PRIO]) &&
+		(!(mask & BIT(SMART_IO_TOKEN_RT)) ||
+		 smart_io_token_available(&dd->tokens, SMART_IO_TOKEN_RT))) ||
+	       (dd_has_work_for_prio(&dd->per_prio[DD_BE_PRIO]) &&
+		(!(mask & BIT(SMART_IO_TOKEN_BE)) ||
+		 smart_io_token_available(&dd->tokens, SMART_IO_TOKEN_BE)));
 }
 
 /*
@@ -1700,13 +1025,6 @@ bool smart_deadline_rq_is_foreground(const struct request *rq)
 	if (!elevator || READ_ONCE(elevator->type) != &smart_deadline_elevator)
 		return false;
 
-	/*
-	 * Use the queue-class selection (authoritative meta when classified,
-	 * otherwise the ioprio hint) instead of the throttle request class,
-	 * which requires the throttle meta to be present. This keeps the
-	 * UFS high-priority (CP) marking working even when the throttle is
-	 * disabled (meta not allocated).
-	 */
 	return smart_io_throttle_select_queue(rq) == SMART_IO_QUEUE_HP;
 }
 
@@ -1755,5 +1073,4 @@ void smart_deadline_exit(void)
 		destroy_workqueue(dd_dispatch_wq);
 		dd_dispatch_wq = NULL;
 	}
-	smart_io_throttle_model_thread_exit();
 }

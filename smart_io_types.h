@@ -26,7 +26,7 @@
  * Route bits (HP/VIP) are decisions that can be cleared (e.g. RA demotion).
  * Source bits (PGF/PI/MAIN) are I/O-origin markers and are orthogonal to
  * routing; they are never cleared by a routing decision.
- * RL action bits (7-8) are defined separately in smart_io_rl.h.
+ * Hint bits 7-8 are unused.
  */
 #define SMART_IO_HP_IOPRIO_HINT   (1U << 3)
 #define SMART_IO_PGF_IOPRIO_HINT  (1U << 4)

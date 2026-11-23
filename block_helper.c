@@ -13,7 +13,6 @@
 #include <block/elevator.h>
 
 #include "smart_io_types.h"
-#include "smart_io_rl.h"
 #include "smart_io_log.h"
 
 static inline u16 get_file_ext_id(const char *ext)

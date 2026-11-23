@@ -11,7 +11,6 @@
 
 #include "io_semantics.h"
 #include "smart_io_log.h"
-#include "smart_io_rl.h"
 #include "keyio_s_state.h"
 #include "system_context.h"
 #include "tp_binder.h"
@@ -141,7 +140,6 @@ void smart_io_set_fg_uid(uid_t uid)
 	 * clean. fg_main_pid changes do NOT reset it (that write is late/stale
 	 * and would clear the interval mid-epoch).
 	 */
-	smart_io_rl_note_fg_change(-1, (u32)uid);
 }
 
 int smart_io_get_fg_uid(void)
